@@ -2,7 +2,10 @@ mod db;
 mod downloader;
 mod media_controls;
 mod models;
+mod mpv_engine;
+mod mpv_surface;
 mod server;
+mod standalone_stream;
 mod system;
 mod whisper;
 mod license;
@@ -14,9 +17,15 @@ mod tests; // Added tests module
 use db::*;
 use downloader::*;
 use media_controls::*;
+use mpv_engine::*;
+use standalone_stream::*;
 use license::*;
 use souvlaki::{MediaControlEvent, MediaControls, MediaMetadata, PlatformConfig};
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex,
+};
 use system::*;
 use whisper::*;
 use telemetry::*;
@@ -24,6 +33,125 @@ use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     Emitter, Manager,
 };
+
+pub struct StartupLaunchState {
+    pub initial_media: Mutex<Option<String>>,
+    pub hub_initialized: AtomicBool,
+}
+
+const MEDIA_EXTENSIONS: &[&str] = &[
+    // Video
+    "mp4", "mkv", "webm", "avi", "mov", "m4v", "wmv", "flv", "ts", "m2ts", "mpg", "mpeg", "ogv",
+    "3gp", "3g2", "vob", "asf", "mts", "divx",
+    // Audio
+    "mp3", "flac", "m4a", "aac", "opus", "ogg", "wav", "wma", "mka", "alac", "ape", "wv", "ac3",
+    "eac3", "dts", "oga",
+    // Playlists
+    "m3u", "m3u8", "pls", "xspf",
+];
+
+fn is_stream_url(arg: &str) -> bool {
+    let lower = arg.to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("rtsp://")
+        || lower.starts_with("rtsps://")
+        || lower.starts_with("rtmp://")
+        || lower.starts_with("rtmps://")
+        || lower.starts_with("mms://")
+        || lower.starts_with("mmsh://")
+        || lower.starts_with("udp://")
+        || lower.starts_with("rtp://")
+        || lower.starts_with("file://")
+}
+
+fn has_media_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| MEDIA_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
+/// Extract a media file path or stream URL from CLI arguments (skipping argv[0] and flags).
+pub fn extract_media_arg(args: &[String], cwd: Option<&str>) -> Option<String> {
+    for raw in args.iter().skip(1) {
+        let arg = raw.trim().trim_matches('"');
+        if arg.is_empty() || arg.starts_with('-') {
+            continue;
+        }
+        if is_stream_url(arg) {
+            return Some(arg.to_string());
+        }
+        let candidate = PathBuf::from(arg);
+        let resolved = if candidate.is_relative() {
+            if let Some(dir) = cwd.filter(|d| !d.is_empty()) {
+                PathBuf::from(dir).join(&candidate)
+            } else {
+                candidate
+            }
+        } else {
+            candidate
+        };
+        if resolved.is_file() || has_media_extension(&resolved) {
+            return Some(resolved.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+fn run_hub_initialization(app_handle: &tauri::AppHandle) {
+    if let Err(e) = init_db(app_handle) {
+        eprintln!("Database initialization error: {}", e);
+    }
+
+    // Auto-migrate legacy data from %USERPROFILE%\Videos\ViveStream to %USERPROFILE%\ViveStream
+    crate::system::auto_migrate_legacy_data(app_handle);
+
+    // Asynchronously optimize thumbnails in background for smooth 60+ FPS performance
+    optimize_all_thumbnails(app_handle, None, false);
+
+    let server_handle = app_handle.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Ok(base_dir) = crate::system::get_base_dir(&server_handle) {
+            crate::server::start_server(base_dir, server_handle).await;
+        }
+    });
+
+    // Pre-warm Whisper AI engine hardware telemetry in background so AI / Lyrics Studio tabs open with 0ms latency
+    let whisper_handle = app_handle.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = crate::whisper::check_whisper_status(whisper_handle, Some(false)).await;
+    });
+}
+
+#[tauri::command]
+fn get_startup_media(state: tauri::State<'_, StartupLaunchState>) -> Option<String> {
+    state.initial_media.lock().ok().and_then(|g| g.clone())
+}
+
+#[tauri::command]
+fn clear_startup_media(state: tauri::State<'_, StartupLaunchState>) {
+    if let Ok(mut guard) = state.initial_media.lock() {
+        *guard = None;
+    }
+}
+
+#[tauri::command]
+fn ensure_hub_initialized(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, StartupLaunchState>,
+) -> bool {
+    if state
+        .hub_initialized
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+    {
+        run_hub_initialization(&app);
+        true
+    } else {
+        false
+    }
+}
 
 #[cfg(target_os = "linux")]
 fn suppress_ayatana_warnings() {
@@ -65,35 +193,64 @@ fn suppress_ayatana_warnings() {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    run_with_initial_media(None);
+}
+
+pub fn run_with_initial_media(initial_media: Option<String>) {
     #[cfg(target_os = "linux")]
     suppress_ayatana_warnings();
 
+    let launched_standalone = initial_media.is_some();
+
     tauri::Builder::default()
-        .setup(|app| {
+        .plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
+            let cwd_opt = if cwd.is_empty() {
+                None
+            } else {
+                Some(cwd.as_str())
+            };
+            if let Some(media) = extract_media_arg(&argv, cwd_opt) {
+                if let Some(state) = app.try_state::<StartupLaunchState>() {
+                    if let Ok(mut guard) = state.initial_media.lock() {
+                        *guard = Some(media.clone());
+                    }
+                }
+                let _ = app.emit("open-external-media", media);
+            }
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+        }))
+        .manage(StartupLaunchState {
+            initial_media: Mutex::new(initial_media),
+            hub_initialized: AtomicBool::new(false),
+        })
+        .manage(MpvState::default())
+        .manage(StandaloneStreamState::default())
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::Moved(_)
+            | tauri::WindowEvent::Resized(_)
+            | tauri::WindowEvent::ScaleFactorChanged { .. }
+            | tauri::WindowEvent::Focused(true) => {
+                crate::mpv_engine::sync_mpv_surface_bounds(window.app_handle());
+            }
+            tauri::WindowEvent::Destroyed | tauri::WindowEvent::CloseRequested { .. } => {
+                crate::mpv_engine::destroy_mpv_surface(window.app_handle());
+            }
+            _ => {}
+        })
+        .setup(move |app| {
             let app_handle = app.handle().clone();
 
-            if let Err(e) = init_db(&app_handle) {
-                eprintln!("Database initialization error: {}", e);
-            }
-
-            // Auto-migrate legacy data from %USERPROFILE%\Videos\ViveStream to %USERPROFILE%\ViveStream
-            crate::system::auto_migrate_legacy_data(&app_handle);
-
-            // Asynchronously optimize thumbnails in background for smooth 60+ FPS performance
-            optimize_all_thumbnails(&app_handle, None, false);
-
-            let server_handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                if let Ok(base_dir) = crate::system::get_base_dir(&server_handle) {
-                    crate::server::start_server(base_dir, server_handle).await;
+            // Defer heavy Hub startup when launched directly into Standalone Player Mode
+            if !launched_standalone {
+                if let Some(state) = app.try_state::<StartupLaunchState>() {
+                    state.hub_initialized.store(true, Ordering::SeqCst);
                 }
-            });
-
-            // Pre-warm Whisper AI engine hardware telemetry in background so AI / Lyrics Studio tabs open with 0ms latency
-            let whisper_handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                let _ = crate::whisper::check_whisper_status(whisper_handle, Some(false)).await;
-            });
+                run_hub_initialization(&app_handle);
+            }
 
             if let Some(icon) = app.default_window_icon() {
                 let handle = app.handle().clone();
@@ -239,7 +396,55 @@ pub fn run() {
             get_live_hardware_usage,
             run_whisper_benchmark,
             probe_media_file,
-            get_whisper_capabilities
+            get_whisper_capabilities,
+            get_startup_media,
+            clear_startup_media,
+            ensure_hub_initialized,
+            mpv_get_status,
+            mpv_ensure_initialized,
+            mpv_load_file,
+            mpv_play,
+            mpv_pause,
+            mpv_toggle_pause,
+            mpv_stop,
+            mpv_seek,
+            mpv_frame_step,
+            mpv_frame_back_step,
+            mpv_set_volume,
+            mpv_set_mute,
+            mpv_set_audio_track,
+            mpv_set_audio_delay,
+            mpv_set_audio_eq,
+            mpv_toggle_audio_normalize,
+            mpv_set_speed,
+            mpv_set_ab_loop,
+            mpv_set_loop_file,
+            mpv_set_sub_track,
+            mpv_set_secondary_sub_track,
+            mpv_add_external_sub,
+            mpv_set_sub_delay,
+            mpv_set_sub_style,
+            mpv_set_sub_visibility,
+            mpv_set_aspect,
+            mpv_set_rotate,
+            mpv_set_flip,
+            mpv_set_zoom,
+            mpv_set_pan,
+            mpv_set_deinterlace,
+            mpv_set_color_adjust,
+            mpv_set_sharpen,
+            mpv_set_denoise,
+            mpv_screenshot,
+            mpv_get_tracks,
+            mpv_get_chapters,
+            mpv_get_media_info,
+            mpv_set_wid,
+            mpv_attach_main_surface,
+            mpv_detach_main_surface,
+            mpv_sync_surface_bounds,
+            mpv_install_binary,
+            mpv_write_test_status,
+            register_standalone_media_url
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
