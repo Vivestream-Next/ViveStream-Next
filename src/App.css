@@ -2561,6 +2561,15 @@ input:checked + .slider:before {
   overflow: hidden;
 }
 
+/* Keep Hub opaque; only punch transparency through when libmpv renders on the native backing surface */
+html.mpv-surface-active,
+html.mpv-surface-active body,
+html.mpv-surface-active .app-wrapper,
+.standalone-player-root.mpv-surface-active {
+  background: transparent !important;
+  background-color: transparent !important;
+}
+
 .app-container {
   display: flex;
   flex: 1;
