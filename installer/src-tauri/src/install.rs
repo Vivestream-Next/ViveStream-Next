@@ -335,6 +335,107 @@ pub fn copy_uninstaller(target_dir: &Path) -> Result<(), Box<dyn std::error::Err
     Ok(())
 }
 
+/// Download `libmpv-win64.zip` from ViveStream-Next-Engines and extract `libmpv-2.dll`
+/// directly alongside `vivestream-next.exe` so Standalone Player uses libmpv on first launch.
+pub async fn download_and_install_libmpv(
+    app: &AppHandle,
+    target_dir: &Path,
+) -> Result<(), String> {
+    let target_dll = target_dir.join("libmpv-2.dll");
+    if target_dll.exists() {
+        return Ok(());
+    }
+
+    let _ = app.emit(
+        "install-progress",
+        ProgressPayload {
+            percent: 71.0,
+            status: "Fetching libmpv playback engine...".to_string(),
+        },
+    );
+
+    let client = reqwest::Client::builder()
+        .user_agent("ViveStream-Next-Setup/6.1.0")
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))?;
+
+    let urls = [
+        "https://github.com/Vivestream-Next/ViveStream-Next-Engines/releases/latest/download/libmpv-win64.zip",
+        "https://github.com/rootlocalghost/ViveStream-Next-Engines/releases/latest/download/libmpv-win64.zip",
+    ];
+
+    let mut response = None;
+    for url in urls {
+        if let Ok(resp) = client.get(url).send().await {
+            if resp.status().is_success() {
+                response = Some(resp);
+                break;
+            }
+        }
+    }
+
+    let mut resp = response.ok_or_else(|| {
+        "libmpv-win64.zip is not yet available from ViveStream-Next-Engines (can be enabled later in-app).".to_string()
+    })?;
+
+    let total_bytes = resp.content_length().unwrap_or(0);
+    let mut zip_bytes = Vec::with_capacity(total_bytes.min(80 * 1024 * 1024) as usize);
+    let mut last_pct: f64 = 71.0;
+
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("Download interrupted: {e}"))? {
+        zip_bytes.extend_from_slice(&chunk);
+        if total_bytes > 0 {
+            let ratio = (zip_bytes.len() as f64 / total_bytes as f64).min(1.0);
+            let pct = 71.0 + ratio * 15.0;
+            if pct - last_pct >= 0.8 || ratio >= 1.0 {
+                last_pct = pct;
+                let dl_mb = zip_bytes.len() as f64 / (1024.0 * 1024.0);
+                let tot_mb = total_bytes as f64 / (1024.0 * 1024.0);
+                let _ = app.emit(
+                    "install-progress",
+                    ProgressPayload {
+                        percent: pct,
+                        status: format!("Downloading libmpv engine ({dl_mb:.1} / {tot_mb:.1} MB)..."),
+                    },
+                );
+            }
+        }
+    }
+
+    let _ = app.emit(
+        "install-progress",
+        ProgressPayload {
+            percent: 87.0,
+            status: "Extracting libmpv-2.dll...".to_string(),
+        },
+    );
+
+    let reader = Cursor::new(zip_bytes);
+    let mut archive = zip::ZipArchive::new(reader).map_err(|e| format!("Invalid libmpv zip: {e}"))?;
+    let mut extracted = false;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+        let fname = entry
+            .enclosed_name()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+            .unwrap_or_default();
+        if fname.eq_ignore_ascii_case("libmpv-2.dll") {
+            if target_dll.exists() {
+                safe_remove_file(&target_dll);
+            }
+            let mut out = File::create(&target_dll).map_err(|e| e.to_string())?;
+            io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+            extracted = true;
+            break;
+        }
+    }
+
+    if !extracted {
+        return Err("libmpv-2.dll not found inside libmpv-win64.zip".to_string());
+    }
+    Ok(())
+}
+
 fn create_single_shortcut(target_exe: &str, working_dir: &str, lnk_path: &Path) {
     let script = format!(
         "$ws = New-Object -ComObject WScript.Shell; \
