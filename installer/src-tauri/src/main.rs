@@ -104,11 +104,22 @@ async fn start_installation(
     // 1. Extract payload
     install::extract_payload(&app, &target_dir).map_err(|e| e.to_string())?;
 
+    // 1b. Fetch libmpv-2.dll from ViveStream-Next-Engines (non-fatal if offline / unpublished yet)
+    if let Err(err) = install::download_and_install_libmpv(&app, &target_dir).await {
+        let _ = app.emit(
+            "install-progress",
+            install::ProgressPayload {
+                percent: 87.0,
+                status: format!("Skipping libmpv for now: {err}"),
+            },
+        );
+    }
+
     // 2. Configure uninstaller
     let _ = app.emit(
         "install-progress",
         install::ProgressPayload {
-            percent: 75.0,
+            percent: 89.0,
             status: "Configuring uninstaller...".to_string(),
         },
     );
@@ -118,7 +129,7 @@ async fn start_installation(
     let _ = app.emit(
         "install-progress",
         install::ProgressPayload {
-            percent: 85.0,
+            percent: 93.0,
             status: "Creating shortcuts...".to_string(),
         },
     );
