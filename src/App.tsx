@@ -55,6 +55,7 @@ import FloatingSortBar from "./components/FloatingSortBar";
 const Home = lazy(() => import("./pages/Home"));
 const Downloads = lazy(() => import("./pages/Downloads"));
 const Player = lazy(() => import("./pages/Player"));
+const StandalonePlayer = lazy(() => import("./pages/StandalonePlayer"));
 const Setup = lazy(() => import("./pages/Setup"));
 const Settings = lazy(() => import("./pages/Settings"));
 const Favourites = lazy(() => import("./pages/Favourites"));
@@ -119,6 +120,10 @@ const ImmersiveTitleBar = () => {
 
 const AppLifecycle: Component<{ children?: any }> = (props) => {
   const [needsSetup, setNeedsSetup] = createSignal<boolean | null>(false);
+  const [hubChecksStarted, setHubChecksStarted] = createSignal(false);
+  const location = useLocation();
+  const navigate = useNavigate();
+  const isStandalone = () => location.pathname.startsWith("/standalone");
 
   const LAST_ENGINE_CHECK_KEY = "vs_last_engine_check_timestamp";
   const TWENTY_FOUR_HOURS = 24 * 60 * 60 * 1000;
@@ -177,25 +182,12 @@ const AppLifecycle: Component<{ children?: any }> = (props) => {
     }
   };
 
-  onMount(() => {
-    let unlistenCompleted: (() => void) | undefined;
-    let unlistenProgress: (() => void) | undefined;
-    if (typeof window !== "undefined" && (window as any).__TAURI_INTERNALS__) {
-      listen("engine-update-completed", () => {
-        setEngineUpdateReady(true);
-      })
-        .then((un) => {
-          unlistenCompleted = un;
-        })
-        .catch(() => {});
+  const startHubChecks = () => {
+    if (hubChecksStarted()) return;
+    setHubChecksStarted(true);
 
-      listen<UpdateProgressEvent>("update-progress", (event) => {
-        setUpdateProgress(event.payload);
-      })
-        .then((un) => {
-          unlistenProgress = un;
-        })
-        .catch(() => {});
+    if (typeof window !== "undefined" && (window as any).__TAURI_INTERNALS__) {
+      invoke("ensure_hub_initialized").catch(() => {});
     }
 
     invoke<{
@@ -216,55 +208,122 @@ const AppLifecycle: Component<{ children?: any }> = (props) => {
         console.error("Core engine validation failure:", e);
         setNeedsSetup(true);
       });
+  };
+
+  onMount(() => {
+    let unlistenCompleted: (() => void) | undefined;
+    let unlistenProgress: (() => void) | undefined;
+    let unlistenExternalMedia: (() => void) | undefined;
+    const isTauri =
+      typeof window !== "undefined" && !!(window as any).__TAURI_INTERNALS__;
+
+    if (isTauri) {
+      listen("engine-update-completed", () => {
+        setEngineUpdateReady(true);
+      })
+        .then((un) => {
+          unlistenCompleted = un;
+        })
+        .catch(() => {});
+
+      listen<UpdateProgressEvent>("update-progress", (event) => {
+        setUpdateProgress(event.payload);
+      })
+        .then((un) => {
+          unlistenProgress = un;
+        })
+        .catch(() => {});
+
+      listen<string>("open-external-media", (event) => {
+        if (event.payload && !location.pathname.startsWith("/standalone")) {
+          navigate("/standalone", { replace: true });
+        }
+      })
+        .then((un) => {
+          unlistenExternalMedia = un;
+        })
+        .catch(() => {});
+
+      invoke<string | null>("get_startup_media")
+        .then((media) => {
+          if (media) {
+            setNeedsSetup(false);
+            if (!location.pathname.startsWith("/standalone")) {
+              navigate("/standalone", { replace: true });
+            }
+          } else {
+            startHubChecks();
+          }
+        })
+        .catch(() => {
+          startHubChecks();
+        });
+    } else if (!isStandalone()) {
+      startHubChecks();
+    }
 
     return () => {
       if (unlistenCompleted) unlistenCompleted();
       if (unlistenProgress) unlistenProgress();
+      if (unlistenExternalMedia) unlistenExternalMedia();
     };
   });
 
+  // Only trigger deferred Hub startup on an actual transition FROM /standalone TO a Hub route
+  let prevStandalone = false;
+  createEffect(() => {
+    const standalone = isStandalone();
+    if (prevStandalone && !standalone && !hubChecksStarted()) {
+      startHubChecks();
+    }
+    prevStandalone = standalone;
+  });
+
   return (
-    <div class="app-wrapper">
+    <div class={`app-wrapper ${isStandalone() ? "is-standalone-mode" : ""}`}>
       <NotificationSystem />
-      <ShortcutsModal
-        isOpen={showShortcutsModal()}
-        onClose={() => setShowShortcutsModal(false)}
-      />
-      <ArcadeModal
-        isOpen={showArcadeModal()}
-        onClose={() => setShowArcadeModal(false)}
-      />
-      <FuelTheCodeModal />
-      <FPSCounter />
-      <PixelMascot />
-      <ImmersiveTitleBar />
-      <Show
-        when={needsSetup() !== null}
-        fallback={
-          <div class="setup-loading-screen">
-            <i class="ph ph-spinner spinIcon setup-loading-spinner"></i>
-          </div>
-        }
-      >
+      <Show when={!isStandalone()}>
+        <ShortcutsModal
+          isOpen={showShortcutsModal()}
+          onClose={() => setShowShortcutsModal(false)}
+        />
+        <ArcadeModal
+          isOpen={showArcadeModal()}
+          onClose={() => setShowArcadeModal(false)}
+        />
+        <FuelTheCodeModal />
+        <FPSCounter />
+        <PixelMascot />
+        <ImmersiveTitleBar />
         <Show
-          when={needsSetup() === false && !forceSetup()}
+          when={needsSetup() !== null}
           fallback={
-            <Setup
-              onComplete={() => {
-                setNeedsSetup(false);
-                setForceSetup(false);
-              }}
-            />
+            <div class="setup-loading-screen">
+              <i class="ph ph-spinner spinIcon setup-loading-spinner"></i>
+            </div>
           }
         >
-          <div class="top-floating-header">
-            <GlobalSearch />
-            <FloatingSortBar />
-          </div>
-          <Miniplayer />
-          {props.children}
+          <Show
+            when={needsSetup() === false && !forceSetup()}
+            fallback={
+              <Setup
+                onComplete={() => {
+                  setNeedsSetup(false);
+                  setForceSetup(false);
+                }}
+              />
+            }
+          >
+            <div class="top-floating-header">
+              <GlobalSearch />
+              <FloatingSortBar />
+            </div>
+            <Miniplayer />
+            {props.children}
+          </Show>
         </Show>
       </Show>
+      <Show when={isStandalone()}>{props.children}</Show>
     </div>
   );
 };
@@ -627,6 +686,7 @@ const AppLayout: Component<{ children?: any }> = (props) => {
 const App: Component = () => {
   return (
     <Router root={AppLifecycle}>
+      <Route path="/standalone" component={StandalonePlayer} />
       <Route path="/" component={AppLayout}>
         <Route path="/" component={Home} />
         <Route path="/downloads" component={Downloads} />
