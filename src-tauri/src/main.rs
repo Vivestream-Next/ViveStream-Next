@@ -26,5 +26,9 @@ fn main() {
         return;
     }
 
-    vivestream_next_lib::run()
+    let cwd = std::env::current_dir()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned());
+    let initial_media = vivestream_next_lib::extract_media_arg(&args, cwd.as_deref());
+    vivestream_next_lib::run_with_initial_media(initial_media)
 }
