@@ -16,7 +16,7 @@
         "width": 1500,
         "height": 900,
         "decorations": false,
-        "transparent": false
+        "transparent": true
       }
     ],
     "security": {
@@ -36,6 +36,53 @@
     "icon": [
       "icons/icon.png",
       "icons/icon.ico"
+    ],
+    "fileAssociations": [
+      {
+        "ext": [
+          "mp4",
+          "mkv",
+          "webm",
+          "avi",
+          "mov",
+          "m4v",
+          "wmv",
+          "flv",
+          "ts",
+          "m2ts",
+          "mpg",
+          "mpeg",
+          "ogv"
+        ],
+        "name": "ViveStream Video",
+        "description": "Video File",
+        "role": "Viewer"
+      },
+      {
+        "ext": [
+          "mp3",
+          "flac",
+          "m4a",
+          "aac",
+          "opus",
+          "ogg",
+          "wav",
+          "wma",
+          "mka"
+        ],
+        "name": "ViveStream Audio",
+        "description": "Audio File",
+        "role": "Viewer"
+      },
+      {
+        "ext": [
+          "m3u",
+          "m3u8"
+        ],
+        "name": "ViveStream Playlist",
+        "description": "Media Playlist",
+        "role": "Viewer"
+      }
     ]
   }
 }
